@@ -1,5 +1,9 @@
 # Fund Tracking
 
+<!-- recruiter-summary -->
+> **工程定位：Go 后端生产项目。** 使用 Gin、MongoDB、Redis、RabbitMQ、Nginx、systemd 与 GitHub Actions，覆盖 REST API、JWT 认证、缓存/分布式锁、异步任务和 Linux 部署；当前已有线上服务可访问。
+<!-- /recruiter-summary -->
+
 Fund Tracking 是一个已上线的基金信息跟踪系统，用于展示基金列表、基金详情、历史净值快照、趋势图和用户关注列表。项目不提供投资建议、交易、下单或支付能力。
 
 当前项目重点是 Go 后端工程实践：使用 Gin 提供 REST API，MongoDB Atlas 作为数据源，Redis 做缓存与短期任务状态，RabbitMQ 承载异步更新任务，并通过 Nginx、systemd 和 GitHub Actions 组成线上运维链路。
