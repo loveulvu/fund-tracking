@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"fund-tracking-backend-go/internal/fundsource"
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -47,31 +48,24 @@ func ensureFundDailySnapshotIndexes(ctx context.Context) error {
 	return err
 }
 
-func upsertFundDailySnapshot(parentCtx context.Context, fund Fund) error {
+func upsertFundDailySnapshots(parentCtx context.Context, funds []Fund) error {
 	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
-
 	now := time.Now().UTC()
-	collection := getFundDailySnapshotCollection()
-	filter := bson.M{
-		"fund_code":      fund.FundCode,
-		"net_value_date": fund.NetValueDate,
+	cutoff := fundsource.Today().AddDate(0, 0, -(fundHistoryRetentionDays - 1)).Format("2006-01-02")
+	writes := make([]mongo.WriteModel, 0, len(funds))
+	for _, fund := range funds {
+		if fund.NetValueDate < cutoff {
+			continue
+		}
+		filter := bson.M{"fund_code": fund.FundCode, "net_value_date": fund.NetValueDate}
+		update := bson.M{"$set": bson.M{"fund_code": fund.FundCode, "fund_name": fund.FundName, "net_value": fund.NetValue, "day_growth": fund.DayGrowth, "net_value_date": fund.NetValueDate, "update_time": fund.UpdateTime}, "$setOnInsert": bson.M{"created_at": now}}
+		writes = append(writes, mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(update).SetUpsert(true))
 	}
-	update := bson.M{
-		"$set": bson.M{
-			"fund_code":      fund.FundCode,
-			"fund_name":      fund.FundName,
-			"net_value":      fund.NetValue,
-			"day_growth":     fund.DayGrowth,
-			"net_value_date": fund.NetValueDate,
-			"update_time":    fund.UpdateTime,
-		},
-		"$setOnInsert": bson.M{
-			"created_at": now,
-		},
+	if len(writes) == 0 {
+		return nil
 	}
-
-	_, err := collection.UpdateOne(ctx, filter, update, options.Update().SetUpsert(true))
+	_, err := getFundDailySnapshotCollection().BulkWrite(ctx, writes, options.BulkWrite().SetOrdered(false))
 	return err
 }
 
@@ -79,7 +73,7 @@ func cleanupOldFundDailySnapshots(parentCtx context.Context) error {
 	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 	defer cancel()
 
-	cutoffDate := time.Now().UTC().AddDate(0, 0, -fundHistoryRetentionDays).Format("2006-01-02")
+	cutoffDate := fundsource.Today().AddDate(0, 0, -(fundHistoryRetentionDays - 1)).Format("2006-01-02")
 	_, err := getFundDailySnapshotCollection().DeleteMany(ctx, bson.M{
 		"net_value_date": bson.M{"$lt": cutoffDate},
 	})
@@ -95,7 +89,7 @@ func findFundHistory(parentCtx context.Context, fundCode string, rangeValue stri
 		days = 30
 	}
 
-	cutoffDate := time.Now().UTC().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	cutoffDate := fundsource.Today().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 	findOptions := options.Find().
 		SetProjection(bson.M{
 			"_id":            0,

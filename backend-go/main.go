@@ -341,16 +341,12 @@ func main() {
 		mongoClient.Database("fund_tracking").Collection("watchlists"),
 		redisClient,
 		appLogger,
-		func(ctx context.Context, fund updatepkg.Fund) error {
-			return upsertFundDailySnapshot(ctx, Fund{
-				FundCode:     fund.FundCode,
-				FundName:     fund.FundName,
-				NetValue:     fund.NetValue,
-				DayGrowth:    fund.DayGrowth,
-				NetValueDate: fund.NetValueDate,
-				UpdateTime:   fund.UpdateTime,
-				IsSeed:       fund.IsSeed,
-			})
+		func(ctx context.Context, funds []updatepkg.Fund) error {
+			snapshots := make([]Fund, 0, len(funds))
+			for _, fund := range funds {
+				snapshots = append(snapshots, fundFromUpdatePackage(fund))
+			}
+			return upsertFundDailySnapshots(ctx, snapshots)
 		},
 		cleanupOldFundDailySnapshots,
 		invalidateFundDetailCache,
