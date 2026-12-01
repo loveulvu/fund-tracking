@@ -36,6 +36,21 @@ func fetchFundBasicInfo(ctx context.Context, fundCode string) (Fund, error) {
 	return fundFromUpdatePackage(fund), nil
 }
 
+func fetchFundHistory(ctx context.Context, fundCode string) ([]Fund, error) {
+	if fundUpdateService == nil {
+		return nil, errors.New("fund update service is not initialized")
+	}
+	funds, err := fundUpdateService.FetchFundHistory(ctx, fundCode)
+	if err != nil {
+		return nil, err
+	}
+	converted := make([]Fund, 0, len(funds))
+	for _, fund := range funds {
+		converted = append(converted, fundFromUpdatePackage(fund))
+	}
+	return converted, nil
+}
+
 func validateFetchedFund(requestedCode string, fund Fund) error {
 	return updatepkg.ValidateFetchedFund(requestedCode, fundToUpdatePackage(fund))
 }

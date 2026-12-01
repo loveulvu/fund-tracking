@@ -2,14 +2,13 @@ package update
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
-	"strconv"
+	"math"
 	"strings"
 	"time"
+
+	"fund-tracking-backend-go/internal/fundsource"
 
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/bson"
@@ -57,7 +56,8 @@ type Service struct {
 	watchlistCollection *mongo.Collection
 	redisClient         *redis.Client
 	logger              *slog.Logger
-	upsertSnapshot      func(context.Context, Fund) error
+	upsertSnapshot      func(context.Context, []Fund) error
+	provider            fundsource.Provider
 	cleanupSnapshots    func(context.Context) error
 	invalidateCache     func(context.Context, []string)
 }
@@ -67,7 +67,7 @@ func NewService(
 	watchlistCollection *mongo.Collection,
 	redisClient *redis.Client,
 	logger *slog.Logger,
-	upsertSnapshot func(context.Context, Fund) error,
+	upsertSnapshot func(context.Context, []Fund) error,
 	cleanupSnapshots func(context.Context) error,
 	invalidateCache func(context.Context, []string),
 ) *Service {
@@ -80,18 +80,10 @@ func NewService(
 		redisClient:         redisClient,
 		logger:              logger,
 		upsertSnapshot:      upsertSnapshot,
+		provider:            fundsource.NewEastMoney(),
 		cleanupSnapshots:    cleanupSnapshots,
 		invalidateCache:     invalidateCache,
 	}
-}
-
-type fundGZResponse struct {
-	FundCode     string `json:"fundcode"`
-	FundName     string `json:"name"`
-	NetValue     string `json:"dwjz"`
-	DayGrowth    string `json:"gszzl"`
-	NetValueDate string `json:"jzrq"`
-	UpdateTime   string `json:"gztime"`
 }
 
 type updateFundResult struct {
@@ -101,71 +93,58 @@ type updateFundResult struct {
 	Err   error
 }
 
-func parseFloatOrZero(value string) float64 {
-	parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-	if err != nil {
-		return 0
+func (s *Service) fetchFundHistory(ctx context.Context, code string) ([]Fund, error) {
+	if !isValidFundCode(code) {
+		return nil, fmt.Errorf("invalid fund code")
 	}
-	return parsed
+	var existing struct {
+		FundName string `bson:"fund_name"`
+		IsSeed   bool   `bson:"is_seed"`
+	}
+	err := s.fundCollection.FindOne(ctx, bson.M{"fund_code": code}).Decode(&existing)
+	if err != nil && err != mongo.ErrNoDocuments {
+		return nil, err
+	}
+	if err == mongo.ErrNoDocuments {
+		for _, seed := range defaultFundCodes {
+			if seed == code {
+				existing.IsSeed = true
+				break
+			}
+		}
+	}
+	name := strings.TrimSpace(existing.FundName)
+	points, err := s.provider.History(ctx, code)
+	if err != nil {
+		return nil, err
+	}
+	if len(points) == 0 {
+		return nil, fmt.Errorf("empty fund history")
+	}
+	if name == "" {
+		name, err = s.provider.Name(ctx, code)
+		if err != nil {
+			return nil, err
+		}
+	}
+	now := fundsource.Today().Format("2006-01-02 15:04")
+	funds := make([]Fund, 0, len(points))
+	for _, point := range points {
+		fund := Fund{FundCode: code, FundName: name, NetValue: point.Value, DayGrowth: point.Growth, NetValueDate: point.Date, UpdateTime: now, IsSeed: existing.IsSeed}
+		if err := validateFetchedFund(code, fund); err != nil {
+			return nil, err
+		}
+		funds = append(funds, fund)
+	}
+	return funds, nil
 }
 
-func parseFloatRequired(value string, fieldName string) (float64, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return 0, fmt.Errorf("%s is empty", fieldName)
-	}
-	parsed, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%s is invalid: %w", fieldName, err)
-	}
-	return parsed, nil
-}
-
-func (s *Service) fetchFundBasicInfo(ctx context.Context, fundCode string) (Fund, error) {
-	url := fmt.Sprintf("https://fundgz.1234567.com.cn/js/%s.js", fundCode)
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (s *Service) fetchFundBasicInfo(ctx context.Context, code string) (Fund, error) {
+	funds, err := s.fetchFundHistory(ctx, code)
 	if err != nil {
 		return Fund{}, err
 	}
-	req.Header.Set("User-agent", "Mozilla/5.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		s.logger.Error("fund_fetch_failed", "fund_code", fundCode, "source", "fundgz", "error", err)
-		return Fund{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("fund API returned status %d", resp.StatusCode)
-		s.logger.Error("fund_fetch_failed", "fund_code", fundCode, "source", "fundgz", "status", resp.StatusCode, "error", err)
-		return Fund{}, err
-	}
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		s.logger.Error("fund_fetch_failed", "fund_code", fundCode, "source", "fundgz", "stage", "read_body", "error", err)
-		return Fund{}, err
-	}
-	body := strings.TrimSpace(string(bodyBytes))
-	body = strings.TrimPrefix(body, "jsonpgz(")
-	body = strings.TrimSuffix(body, ");")
-	var data fundGZResponse
-	if err := json.Unmarshal([]byte(body), &data); err != nil {
-		s.logger.Error("fund_fetch_failed", "fund_code", fundCode, "source", "fundgz", "stage", "decode", "error", err)
-		return Fund{}, err
-	}
-	netValue, err := parseFloatRequired(data.NetValue, "dwjz")
-	if err != nil {
-		return Fund{}, err
-	}
-	return Fund{
-		FundCode:     data.FundCode,
-		FundName:     data.FundName,
-		NetValue:     netValue,
-		DayGrowth:    parseFloatOrZero(data.DayGrowth),
-		NetValueDate: data.NetValueDate,
-		UpdateTime:   data.UpdateTime,
-		IsSeed:       true,
-	}, nil
+	return funds[0], nil
 }
 
 func validateFetchedFund(requestedCode string, fund Fund) error {
@@ -179,8 +158,8 @@ func validateFetchedFund(requestedCode string, fund Fund) error {
 	if strings.TrimSpace(fund.FundName) == "" {
 		return fmt.Errorf("fund_name is empty")
 	}
-	if strings.TrimSpace(fund.NetValueDate) == "" {
-		return fmt.Errorf("net_value_date is empty")
+	if date, err := time.Parse("2006-01-02", fund.NetValueDate); err != nil || date.Format("2006-01-02") != fund.NetValueDate || fund.NetValueDate > fundsource.Today().Format("2006-01-02") {
+		return fmt.Errorf("net_value_date is invalid")
 	}
 	switch value := fund.UpdateTime.(type) {
 	case string:
@@ -194,30 +173,31 @@ func validateFetchedFund(requestedCode string, fund Fund) error {
 			return fmt.Errorf("update_time is empty")
 		}
 	}
-	if fund.NetValue <= 0 {
+	if fund.NetValue <= 0 || math.IsNaN(fund.NetValue) || math.IsInf(fund.NetValue, 0) || math.IsNaN(fund.DayGrowth) || math.IsInf(fund.DayGrowth, 0) {
 		return fmt.Errorf("net_value must be greater than 0")
 	}
 	return nil
 }
 
 func (s *Service) upsertFundBasicInfo(ctx context.Context, fund Fund) error {
-	filter := bson.M{"fund_code": fund.FundCode}
-	update := bson.M{
-		"$set": bson.M{
-			"fund_code":      fund.FundCode,
-			"fund_name":      fund.FundName,
-			"net_value":      fund.NetValue,
-			"day_growth":     fund.DayGrowth,
-			"net_value_date": fund.NetValueDate,
-			"update_time":    fund.UpdateTime,
-			"is_seed":        fund.IsSeed,
-		},
+	// Match by code, and compare the stored date inside the atomic update.
+	// This avoids inserting a duplicate merely because the date predicate failed.
+	dateOK := bson.M{"$lte": bson.A{bson.M{"$ifNull": bson.A{"$net_value_date", ""}}, fund.NetValueDate}}
+	fields := bson.M{"fund_code": bson.M{"$literal": fund.FundCode}, "is_seed": bson.M{"$ifNull": bson.A{"$is_seed", fund.IsSeed}}}
+	for key, value := range (bson.M{"fund_name": fund.FundName, "net_value": fund.NetValue, "day_growth": fund.DayGrowth, "net_value_date": fund.NetValueDate, "update_time": fund.UpdateTime}) {
+		fields[key] = bson.M{"$cond": bson.A{dateOK, bson.M{"$literal": value}, "$" + key}}
 	}
-	_, err := s.fundCollection.UpdateOne(ctx, filter, update, options.Update().SetUpsert(true))
+	var stored struct {
+		Date string `bson:"net_value_date"`
+	}
+	err := s.fundCollection.FindOneAndUpdate(ctx, bson.M{"fund_code": fund.FundCode}, mongo.Pipeline{bson.D{{Key: "$set", Value: fields}}}, options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Decode(&stored)
 	if err != nil {
-		s.logger.Error("mongo_write_failed", "operation", "upsert_fund_basic_info", "fund_code", fund.FundCode, "error", err)
+		return err
 	}
-	return err
+	if stored.Date != fund.NetValueDate {
+		return fmt.Errorf("upstream NAV %s is older than stored NAV %s", fund.NetValueDate, stored.Date)
+	}
+	return nil
 }
 
 func isValidFundCode(code string) bool {
@@ -279,6 +259,13 @@ func (s *Service) buildUpdateFundCodes(ctx context.Context) ([]string, []string,
 		codes, skipped = appendUniqueValidCode(codes, skipped, seen, skippedSeen, code)
 	}
 
+	imported, err := s.fundCollection.Distinct(ctx, "fund_code", bson.M{})
+	if err != nil {
+		return nil, skipped, err
+	}
+	for _, value := range imported {
+		codes, skipped = appendUniqueValidCode(codes, skipped, seen, skippedSeen, fmt.Sprint(value))
+	}
 	watchlistCodes, err := s.findWatchlistFundCodes(ctx)
 	if err != nil {
 		return nil, skipped, err
@@ -360,26 +347,28 @@ func (s *Service) invalidateFundDetailCache(ctx context.Context, codes []string)
 }
 
 func (s *Service) updateSingleFund(ctx context.Context, fundCode string) updateFundResult {
-	fund, err := s.fetchFundBasicInfo(ctx, fundCode)
+	funds, err := s.fetchFundHistory(ctx, fundCode)
 	if err != nil {
-		return updateFundResult{Code: fundCode, OK: false, Stage: "fetch", Err: err}
+		return updateFundResult{Code: fundCode, Stage: "fetch", Err: err}
 	}
-	if err := validateFetchedFund(fundCode, fund); err != nil {
-		return updateFundResult{Code: fundCode, OK: false, Stage: "validate", Err: err}
-	}
-	if err := s.upsertFundBasicInfo(ctx, fund); err != nil {
-		return updateFundResult{Code: fundCode, OK: false, Stage: "upsert", Err: err}
-	}
+	// Snapshot first: if it fails, the task must not report a successful update.
 	if s.upsertSnapshot != nil {
-		if err := s.upsertSnapshot(ctx, fund); err != nil {
-			s.logger.Error("fund_snapshot_upsert_failed", "fund_code", fundCode, "net_value_date", fund.NetValueDate, "error", err)
+		if err := s.upsertSnapshot(ctx, funds); err != nil {
+			return updateFundResult{Code: fundCode, Stage: "snapshot", Err: err}
 		}
+	}
+	if err := s.upsertFundBasicInfo(ctx, funds[0]); err != nil {
+		return updateFundResult{Code: fundCode, Stage: "upsert", Err: err}
 	}
 	return updateFundResult{Code: fundCode, OK: true}
 }
 
 func (s *Service) FetchFundBasicInfo(ctx context.Context, fundCode string) (Fund, error) {
 	return s.fetchFundBasicInfo(ctx, fundCode)
+}
+
+func (s *Service) FetchFundHistory(ctx context.Context, fundCode string) ([]Fund, error) {
+	return s.fetchFundHistory(ctx, fundCode)
 }
 
 func ValidateFetchedFund(requestedCode string, fund Fund) error {

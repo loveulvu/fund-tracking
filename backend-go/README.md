@@ -69,3 +69,46 @@ docker run -d --name fundtracking-rabbitmq \
 4. Call `POST /api/update/async` with `X-Update-Key`.
 5. Call `GET /api/update/tasks/{taskID}` with `X-Update-Key`.
 6. Open `http://localhost:15672` and inspect the `fund.update.tasks` queue.
+
+
+## NAV source recovery
+
+The update service and authenticated fund import share the EastMoney provider in
+`internal/fundsource`. It retrieves published daily NAV and daily growth from
+the historical NAV endpoint, rather than mixing NAV with intraday estimates.
+The provider checks the response envelope, dates, finite numeric values and
+exact fund names, and retries transient HTTP failures at most once.
+
+- The update target is the union of default funds, imported/stored funds and watchlist funds.
+- Daily snapshots are bulk-upserted for the latest 30 calendar days (China market dates).
+- Latest NAV is guarded against older dates using an atomic MongoDB update.
+- Existing seed flags and unrelated metadata are preserved.
+- External data endpoints are not guaranteed stable; no secondary provider is configured.
+
+Run the offline tests normally:
+
+```bash
+go test ./...
+go vet ./...
+```
+
+Opt-in network smoke test (read-only, external requests):
+
+```powershell
+$env:FUND_SOURCE_LIVE_TEST='1'
+go test ./internal/fundsource -run TestLiveEastMoney -v -count=1
+Remove-Item Env:FUND_SOURCE_LIVE_TEST
+```
+
+For live MongoDB integration tests, start a **fresh isolated MongoDB instance**
+on 127.0.0.1:37017, never a production or shared database. Then run:
+
+```powershell
+$env:FUND_RECOVERY_LOCAL_MONGO_TEST='1'
+go test ./... -run TestRecovery -v -count=1
+Remove-Item Env:FUND_RECOVERY_LOCAL_MONGO_TEST
+```
+
+These integration tests write local test data and make requests to the upstream
+data source. They do not exercise the Redis lock, RabbitMQ worker or production
+GitHub Actions. Verify those dependencies separately before deployment.

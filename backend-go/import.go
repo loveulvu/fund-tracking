@@ -61,10 +61,11 @@ func importFundByCode(ctx context.Context, fundCode string) (importFundResponse,
 		return buildExistingImportResponse(existingFund), http.StatusOK, nil
 	}
 
-	fund, err := fetchFundBasicInfo(ctx, fundCode)
+	funds, err := fetchFundHistory(ctx, fundCode)
 	if err != nil {
 		return importFundResponse{}, http.StatusBadGateway, err
 	}
+	fund := funds[0]
 	if err := validateFetchedFund(fundCode, fund); err != nil {
 		return importFundResponse{}, http.StatusBadGateway, err
 	}
@@ -77,6 +78,10 @@ func importFundByCode(ctx context.Context, fundCode string) (importFundResponse,
 	status := "success"
 	warnings := make([]string, 0)
 	metadataFields := make([]string, 0)
+	if err := upsertFundDailySnapshots(ctx, funds); err != nil {
+		status = "partial_success"
+		warnings = append(warnings, "snapshot update failed: "+err.Error())
+	}
 
 	metadata, err := fetchFundMetadata(ctx, fundCode)
 	if err != nil {
